@@ -74,6 +74,16 @@
 #   중단하던 조기종료 조건이 너무 성급했던 것으로 추정 - 연속 3번 "새 데이터
 #   없음"이 나와야 진짜 종료로 판단하도록 완화, 페이지 상한도 늘림.
 # v1.4.0: 위 v1.5.0~v1.5.4 개발/테스트 사이클을 정식 릴리즈로 확정.
+# v1.4.1 (2026-11-07): 토큰 발급 경쟁·재시도 폭주 방지 + 장외 종가 재시도(사용자 확정 "일단 두개해주고").
+#   [배경] 11/07(토) 재시작 뒤 KOSPI·종목이 전부 '-'. 로그: 09:35부터 "token 발급 제한(EGW00133)" 29회,
+#   "access token 발급 실패(EGW00002 서버 에러)" 12회. 한투 서버 쪽 문제(주말 점검 추정)에, 종가·지수·수급·MA
+#   4개 작업이 각자 동시에 토큰을 요청하고 1분 뒤 또 동시에 재시도해서 발급 제한까지 겹침.
+#   그리고 시작할 때 종가 조회가 한 번 실패하면 장 시작(평일 09:00)까지 다시 안 받아서 계속 '-'였음.
+#   (1) 토큰 발급을 asyncio.Lock으로 한 번에 하나만 - 나머지 작업은 기다렸다가 받은 토큰을 같이 씀
+#   (2) 발급에 실패하면 5분 동안은 새로 요청하지 않음(각 작업이 따로 재시도하며 제한을 다시 거는 것 방지)
+#   (3) 장외 대기 중 종목 종가가 하나도 없으면 10분마다 종가 조회 다시 시도(서버가 돌아오면 재시작 없이 채워짐)
+#   * 매매 스크립트들의 kis_token_cache.json 공유는 하지 않음 - 이 통합의 앱 키가 같은지 키 파일을 열지 않고는
+#     확인할 수 없어서(다른 키의 토큰을 쓰면 오류)
 #   [개요] 사용자 실제 HA 서버에서 종목 MA(삼성전자 20일선 등)뿐 아니라 지수
 #   MA(코스피 200일선, 3단계 폴백 중 네이버 경로)까지 정상 조회되는 것을
 #   최종 확인함. v1.3.2와 동일한 패턴으로 4자리 개발 버전(1.5.x)을 3자리
@@ -443,6 +453,9 @@ class KisRealtimeCoordinator:
         # App Key/Secret으로 직접 발급 → kis_token_cache.json 불필요
         self._access_token: str       = ""
         self._token_expires: datetime = datetime.min
+        # [v1.4.1] 토큰 발급은 한 번에 하나만(4개 작업 동시 요청 방지) + 실패 후 쉬는 시각(monotonic 초)
+        self._token_lock = asyncio.Lock()
+        self._token_fail_until: float = 0.0
 
         # sensor 콜백: entity_name → callable(data)
         self._callbacks: dict[str, list] = {}
@@ -536,7 +549,31 @@ class KisRealtimeCoordinator:
 
     # ── KIS Access Token 발급 ───────────────────
     async def _get_access_token(self) -> str:
-        """KIS OAuth2 access token 발급 (24시간 유효, 자동 갱신)
+        """[v1.4.1] 토큰 요청 입구 - 유효한 토큰이 있으면 바로, 없으면 잠금 안에서 1번만 발급.
+        발급 실패 후 5분 동안은 새로 요청하지 않고 기존(빈) 토큰을 돌려줌."""
+        def _valid() -> bool:
+            return bool(self._access_token) and datetime.now(KST) < self._token_expires - timedelta(minutes=10)
+
+        if _valid():
+            return self._access_token
+        if time.monotonic() < self._token_fail_until:
+            return self._access_token
+        async with self._token_lock:
+            # 잠금을 기다리는 동안 다른 작업이 받아뒀으면 그대로 사용
+            if _valid():
+                return self._access_token
+            if time.monotonic() < self._token_fail_until:
+                return self._access_token
+            before = self._access_token
+            tok = await self._issue_access_token()
+            if not tok or (tok == before and not _valid()):
+                self._token_fail_until = time.monotonic() + 300
+                log.warning("[v1.4.1] 토큰 발급 실패 - 5분 뒤 다시 시도(그 사이 조회는 건너뜀)")
+            return tok
+
+    async def _issue_access_token(self) -> str:
+        """[v1.4.1] 예전 _get_access_token 본문 그대로(이름만 바꿈) - 실제 발급·재시도.
+        KIS OAuth2 access token 발급 (24시간 유효, 자동 갱신)
         - 1분에 1회 발급 제한 → 기존 token 유지 후 60초 후 재시도
         - App Key/Secret으로 직접 발급 → 외부 파일 불필요
         """
@@ -1188,8 +1225,18 @@ class KisRealtimeCoordinator:
         while True:
             try:
                 # 장외 대기
+                # [v1.4.1] 대기 중 종목 종가가 하나도 없으면(시작 때 조회 실패) 10분마다 다시 시도
+                #   예전: while not is_market_hours(): await asyncio.sleep(60)
+                waited = 0
                 while not is_market_hours():
                     await asyncio.sleep(60)
+                    waited += 1
+                    if waited % 10 == 0 and self._stocks and not any(e in self.data for e in self._stocks.values()):
+                        log.info("[v1.4.1] 장외 종가가 없어 다시 조회")
+                        try:
+                            await self._fetch_all_closing()
+                        except Exception as e:
+                            log.error(f"종가 재조회 실패: {e}")
 
                 log.info("장 시작 - WebSocket 연결")
                 approval_key = await self._get_approval_key()
