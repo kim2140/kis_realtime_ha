@@ -4,7 +4,7 @@
 
 [![hacs_badge](https://img.shields.io/badge/HACS-Custom-orange.svg)](https://github.com/hacs/integration)
 [![HA Version](https://img.shields.io/badge/Home%20Assistant-2023.1%2B-blue)](https://www.home-assistant.io/)
-[![Version](https://img.shields.io/badge/Version-1.4.1-green)]()
+[![Version](https://img.shields.io/badge/Version-1.5.0-green)]()
 
 Real-time Korean stock/ETF prices and KOSPI/KOSDAQ index via KIS (Korea Investment & Securities) API as Home Assistant sensors.
 
@@ -22,7 +22,8 @@ Real-time Korean stock/ETF prices and KOSPI/KOSDAQ index via KIS (Korea Investme
 | **Rich attributes** | Price, change rate, O/H/L, volume, strength, PER/PBR, foreign ratio, etc. |
 | **Fixed entity ID** | Always `sensor.kis_{code}` regardless of display name |
 | **Supply/demand (institutional net buy) 🆕** | Institutional/foreign/individual net buy for stocks + KOSPI/KOSDAQ market-wide totals via polling |
-| **Moving averages (MA) 🆕** | Add SMA sensors for any period you want (e.g. 10/30/60/200 days) on top of any stock or index — multiple periods at once via a comma-separated list |
+| **Overseas quotes 🆕 (v1.5.0)** | Overseas stocks (NASDAQ/NYSE/AMEX and 6 more exchanges) plus overseas indices/FX/gold with the same app key — polled frequently only during that market's hours (US DST handled automatically) |
+| **Moving averages (MA)** | Add SMA sensors for any period you want (e.g. 10/30/60/200 days) on top of any stock or index — multiple periods at once via a comma-separated list |
 
 ---
 
@@ -101,8 +102,17 @@ Integration → KIS 실시간 주식 시세 → **⚙️ Configure**
 3. Enter desired periods as a comma-separated list, e.g. `10,30,60,200` — no default value, must be typed each time
 4. Submit → one sensor is created per period (duplicates for the same target+period are silently skipped)
 
-#### Remove Stock / Index / MA
-1. Select **종목/지수/MA 삭제**
+#### Add Overseas Quote 🆕 (v1.5.0)
+1. Select **해외 시세 추가**
+2. Choose a market: an overseas stock exchange (NAS/NYS/AMS/HKS/TSE/SHS/SZS/HSX/HNX) or overseas index / FX / gold
+3. Enter the ticker or code (e.g. `NVDA`, `TQQQ` on NASDAQ / index `.DJI`)
+4. Confirm the display name → creates `sensor.kis_nvda`, `sensor.kis_dji`, etc.
+
+> ⚠ Only `.DJI` (Dow) is confirmed in KIS's official examples. `COMP`, `SPX`, `NDX` and FX/gold codes are
+> unverified — if a value doesn't show up, check HA log lines starting with `[해외]` for the KIS error message.
+
+#### Remove Stock / Index / MA / Overseas
+1. Select **종목/지수/MA/해외 삭제**
 2. Check items to remove → Submit → removed immediately
 
 ---
@@ -188,6 +198,21 @@ history was retrieved that cycle, not that the value is wrong.
 > fallback tier) as of v1.4.0. If it fails for you, check the HA logs for lines starting with `[MA]` —
 > they show exactly which tier failed and why.
 
+### Overseas Sensor (`sensor.kis_{ticker}`, `sensor.kis_{index code}`) 🆕
+
+| Attribute | Description |
+|---|---|
+| state | Current price (exchange currency for stocks, pt for indices) |
+| `change` / `change_rate` | Change vs previous close / % — computed from price and previous close |
+| `sign` | ↑ / → / ↓ |
+| `prev_close` | Previous close |
+| `market_open` | Whether that market was open at fetch time |
+| `currency` | Currency (stocks only, e.g. USD) |
+| `name` | Korean name (indices/FX/gold only, from KIS) |
+
+> Attribute names match the domestic sensors, so automations and dashboards can treat both the same way.
+> Overseas quotes use REST only (configured interval while the market is open, default 30s; every 10 min otherwise).
+
 ---
 
 ## 🕐 Market Hours
@@ -197,6 +222,8 @@ history was retrieved that cycle, not that the value is wrong.
 | 09:00 ~ 15:30 | WebSocket real-time price |
 | 15:30 close | REST API fetches closing price |
 | After hours / Weekend | Last closing price retained, auto-reconnect at 09:00 |
+| US regular session (22:30–05:00 in DST / 23:30–06:00 otherwise) | Overseas stocks/indices polled at the configured interval (default 30s) |
+| Outside US session | Overseas stocks/indices every 10 min (FX/gold always at the configured interval) |
 
 ---
 

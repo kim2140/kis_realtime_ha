@@ -1,3 +1,25 @@
+# v1.5.0
+# [버전 히스토리 - 내림차순]
+#   v1.5.0 (2026-12-06): 해외 시세 추가 - 해외주식(HHDFS00000300) + 해외지수/환율/금(FHKST03030100)
+#   v1.4.1 (2026-11-07): 토큰 발급 경쟁·재시도 폭주 방지 + 장외 종가 재시도
+#   v1.4.0: 이동평균선(MA) 정식 릴리즈
+#   v1.3.2: 수급(네이버 스크랩) 정식 릴리즈
+#   v1.0.0: WebSocket 실시간 체결 + 지수 REST
+#
+# v1.5.0 (2026-12-06): 해외 시세 추가 (사용자 요청 "해외시세도 받고 싶은데 / KIS에서 받을 수 있을까")
+#   [개요] SmallTV 주식 화면에 미국 주식·나스닥 등을 같이 띄우려고 추가.
+#   (1) 해외주식: 해외주식 현재체결가(HHDFS00000300). 등락은 KIS의 diff/rate를 그대로
+#       믿지 않고 last(현재가) - base(전일종가)로 직접 계산 - 해외 diff가 부호 없는 절대값으로
+#       오는지 공식 예제로 확인이 안 돼서, 부호가 틀릴 여지를 아예 없앰. base가 없을 때만 rate 사용.
+#   (2) 해외지수/환율/금: 기간별시세(FHKST03030100)의 output1(현재가 요약)만 사용.
+#   (3) 별도 태스크(_run_overseas_poll)로 돌림 - 국내 WebSocket/지수/수급/MA 루프와 독립이라
+#       해외 쪽 실패가 국내 센서에 번지지 않음. 토큰은 v1.4.1의 잠금(_token_lock)을 그대로 공유.
+#   (4) 해외장이 열려 있을 때만 설정 간격(기본 30초)으로, 닫혀 있으면 10분 간격으로 조회 -
+#       미국 서머타임은 거래소 시간대(America/New_York)로 계산해서 자동 반영.
+#   (5) 가격 0 이하 응답(점검 시간 등)은 무시하고 마지막 정상값 유지 - 국내 지수와 같은 방식.
+#   ⚠ 실제 앱키로 살아있는 응답을 직접 테스트하지 못했음. 첫 실행 때 log.debug의 원본 응답을
+#     한번 확인 권장 (특히 COMP/SPX 같은 지수코드와 환율·금 코드).
+#
 # v1.0.0
 # KIS 실시간 시세 Coordinator
 # - WebSocket (H0STCNT0): 장중 실시간 체결가
@@ -129,9 +151,120 @@ from .const import (
     NAVER_INDEX_DAY_URL,
     SIGN_MAP,
     WS_FIELD_NAMES,
+    # v1.5.0: 해외 시세
+    CONF_OVERSEAS_POLL,
+    DEFAULT_OVERSEAS_POLL,
+    OVERSEAS_IDLE_POLL,
+    TR_OVERSEAS_PRICE,
+    TR_OVERSEAS_CHART,
+    OVERSEAS_EXCHANGES,
 )
 
 log = logging.getLogger(__name__)
+
+
+# ── v1.5.0: 해외 시세 순수 함수 (HA 없이 단위 테스트 가능하도록 클래스 밖에 둠) ──
+def _to_float(v, default: float = 0.0) -> float:
+    """KIS 응답은 숫자도 전부 문자열("123.45", "", "+1.2")이라 안전하게 float 변환"""
+    try:
+        s = str(v).strip().replace(",", "")
+        return float(s) if s else default
+    except (TypeError, ValueError):
+        return default
+
+
+def _sign_from_change(change: float) -> str:
+    """등락값 부호 → 국내 센서와 같은 표기(SIGN_MAP의 ↑/→/↓)로 맞춤"""
+    if change > 0:
+        return SIGN_MAP["2"]
+    if change < 0:
+        return SIGN_MAP["5"]
+    return SIGN_MAP["3"]
+
+
+def is_overseas_market_open(excd: str, now: datetime | None = None) -> bool:
+    """v1.5.0 - 해외주식 거래소 정규장 여부(전후 10분 여유 포함).
+    거래소 현지 시간대로 계산하므로 미국 서머타임이 자동 반영됨. 현지 공휴일은 고려하지 않음
+    (공휴일엔 열려있다고 판단해도 30초마다 같은 종가를 받을 뿐 값이 틀어지진 않음)."""
+    info = OVERSEAS_EXCHANGES.get(excd)
+    if not info:
+        return False
+    _, _, tz_name, (oh, om), (ch, cm) = info
+    local = (now or datetime.now(KST)).astimezone(ZoneInfo(tz_name))
+    if local.weekday() >= 5:
+        return False
+    open_t = (datetime.combine(local.date(), dt_time(oh, om), local.tzinfo) - timedelta(minutes=10)).time()
+    close_t = (datetime.combine(local.date(), dt_time(ch, cm), local.tzinfo) + timedelta(minutes=10)).time()
+    return open_t <= local.time() <= close_t
+
+
+def parse_overseas_price(out: dict, excd: str, symbol: str) -> dict | None:
+    """v1.5.0 - HHDFS00000300(해외주식 현재체결가) output → 센서 데이터 dict.
+    price가 0 이하이면 None(점검/장전 빈 응답으로 보고 마지막 정상값 유지)."""
+    if not out:
+        return None
+    price = _to_float(out.get("last"))
+    if price <= 0:
+        return None
+    prev_close = _to_float(out.get("base"))
+    if prev_close > 0:
+        change = price - prev_close
+        change_rate = change / prev_close * 100
+    else:
+        # 전일종가가 없을 때만 KIS 값 사용 (diff는 부호 없이 올 수 있어 rate 부호를 따라감)
+        change_rate = _to_float(out.get("rate"))
+        change = abs(_to_float(out.get("diff"))) * (1 if change_rate >= 0 else -1)
+    decimals = int(_to_float(out.get("zdiv"), 2))
+    currency = OVERSEAS_EXCHANGES.get(excd, ("", "USD"))[1]
+    return {
+        "symbol":      symbol,
+        "exchange":    excd,
+        "currency":    currency,
+        "time":        datetime.now(KST).strftime("%H%M%S"),
+        "price":       round(price, decimals),
+        "prev_close":  round(prev_close, decimals),
+        "change":      round(change, decimals),
+        "change_rate": round(change_rate, 2),
+        "sign":        _sign_from_change(change),
+        "acc_volume":  int(_to_float(out.get("tvol"))),
+        "acc_amount":  _to_float(out.get("tamt")),
+        "orderable":   out.get("ordy", ""),
+        "is_overseas": True,
+    }
+
+
+def parse_overseas_chart(out: dict, div: str, code: str) -> dict | None:
+    """v1.5.0 - FHKST03030100(해외 종목/지수/환율 기간별시세) output1 → 센서 데이터 dict.
+    지수·환율·금은 소수점 자리가 응답에 없어서 4자리로 반올림(환율 1,400.50 / 지수 18,000.12 모두 커버)."""
+    if not out:
+        return None
+    price = _to_float(out.get("ovrs_nmix_prpr"))
+    if price <= 0:
+        return None
+    prev_close = _to_float(out.get("ovrs_nmix_prdy_clpr"))
+    if prev_close > 0:
+        change = price - prev_close
+        change_rate = change / prev_close * 100
+    else:
+        change_rate = _to_float(out.get("prdy_ctrt"))
+        change = abs(_to_float(out.get("ovrs_nmix_prdy_vrss"))) * (1 if change_rate >= 0 else -1)
+    return {
+        "symbol":      code,
+        "market_div":  div,
+        "name":        str(out.get("hts_kor_isnm", "")).strip(),
+        "time":        datetime.now(KST).strftime("%H%M%S"),
+        "price":       round(price, 4),
+        "prev_close":  round(prev_close, 4),
+        "change":      round(change, 4),
+        "change_rate": round(change_rate, 2),
+        "sign":        _sign_from_change(change),
+        "open":        _to_float(out.get("ovrs_prod_oprc")),
+        "high":        _to_float(out.get("ovrs_prod_hgpr")),
+        "low":         _to_float(out.get("ovrs_prod_lwpr")),
+        "acc_volume":  int(_to_float(out.get("acml_vol"))),
+        "is_overseas": True,
+        "is_index":    div == "N",
+    }
 
 
 def is_market_hours() -> bool:
@@ -442,6 +575,12 @@ class KisRealtimeCoordinator:
             m["entity"]: {"code": m["code"], "market_type": m["market_type"], "period": m["period"]}
             for m in config.get("moving_averages", [])
         }
+        # v1.5.0: 해외 항목 - entity_name → {kind("stock"/"chart"), market(거래소코드 또는 시장구분), code}
+        self._overseas = {
+            o["entity"]: {"kind": o["kind"], "market": o["market"], "code": o["code"]}
+            for o in config.get("overseas", [])
+        }
+        self._overseas_poll = config.get(CONF_OVERSEAS_POLL, DEFAULT_OVERSEAS_POLL)
 
         # 업데이트 간격 (UI에서 설정 가능)
         self._throttle_sec = config.get(CONF_THROTTLE_SEC, DEFAULT_THROTTLE_SEC)
@@ -467,6 +606,7 @@ class KisRealtimeCoordinator:
         self._index_task   = None  # v1.0.0: 지수 polling 전용 태스크
         self._investor_task = None  # v1.3.0: 수급(기관 순매수) polling 전용 태스크
         self._ma_task       = None  # v1.5.0: 이동평균(MA) 계산 전용 태스크
+        self._overseas_task = None  # v1.5.0(2026-12): 해외 시세 polling 전용 태스크
         self._session: aiohttp.ClientSession | None = None
 
     # ── 콜백 등록/해제 ──────────────────────────
@@ -514,8 +654,12 @@ class KisRealtimeCoordinator:
         self._investor_task = asyncio.create_task(self._run_investor_poll())
         # v1.5.0: 이동평균(MA) 계산 전용 태스크
         self._ma_task = asyncio.create_task(self._run_ma_poll())
+        # v1.5.0(2026-12): 해외 시세 polling 전용 태스크 (해외 항목이 없으면 루프 안에서 그냥 쉼)
+        self._overseas_task = asyncio.create_task(self._run_overseas_poll())
 
     async def async_stop(self):
+        if self._overseas_task:  # v1.5.0(2026-12)
+            self._overseas_task.cancel()
         if self._task:
             self._task.cancel()
         if self._index_task:
@@ -1058,6 +1202,118 @@ class KisRealtimeCoordinator:
         sorted_dates = sorted(collected.keys())
         closes = [collected[d] for d in sorted_dates]
         return closes[-need_days:] if len(closes) > need_days else closes
+
+    # ── REST: 해외주식 현재체결가 ──── v1.5.0(2026-12) 신규
+    async def _fetch_overseas_stock(self, excd: str, symbol: str) -> dict | None:
+        """HHDFS00000300 - 해외주식 현재체결가. 필수 파라미터는 AUTH(빈 값)/EXCD/SYMB 세 개뿐
+        (국내와 달리 FID_ 접두어 없음 - 공식 예제 price.py 기준)."""
+        access_token = await self._get_access_token()
+        if not access_token:
+            return None
+        url = f"{self._url_base}/uapi/overseas-price/v1/quotations/price"
+        headers = {
+            "authorization": f"Bearer {access_token}",
+            "appkey":        self._app_key,
+            "appsecret":     self._app_secret,
+            "tr_id":         TR_OVERSEAS_PRICE,
+            "custtype":      "P",
+        }
+        params = {"AUTH": "", "EXCD": excd, "SYMB": symbol}
+        try:
+            async with self._session.get(url, headers=headers, params=params, ssl=False) as resp:
+                body = await resp.json()
+                log.debug(f"[해외] 현재체결가 원본 응답 [{excd}:{symbol}]: {body}")
+                if body.get("rt_cd") not in (None, "0"):
+                    log.warning(f"[해외] 현재체결가 오류 [{excd}:{symbol}]: {body.get('msg_cd')} {body.get('msg1')}")
+                    return None
+                return parse_overseas_price(body.get("output", {}), excd, symbol)
+        except Exception as e:
+            log.error(f"[해외] 현재체결가 조회 실패 [{excd}:{symbol}]: {e}")
+            return None
+
+    # ── REST: 해외지수/환율/금 현재가 ──── v1.5.0(2026-12) 신규
+    async def _fetch_overseas_chart(self, div: str, code: str) -> dict | None:
+        """FHKST03030100 - 해외주식 종목/지수/환율 기간별시세(일).
+        현재가 요약(output1)만 쓰면 되므로 최근 7일 범위로 짧게 조회 (주말/휴장 끼어도 빈 응답 방지)."""
+        access_token = await self._get_access_token()
+        if not access_token:
+            return None
+        url = f"{self._url_base}/uapi/overseas-price/v1/quotations/inquire-daily-chartprice"
+        headers = {
+            "authorization": f"Bearer {access_token}",
+            "appkey":        self._app_key,
+            "appsecret":     self._app_secret,
+            "tr_id":         TR_OVERSEAS_CHART,
+            "custtype":      "P",
+        }
+        today = datetime.now(KST).date()
+        params = {
+            "FID_COND_MRKT_DIV_CODE": div,    # N=해외지수 / X=환율 / S=금선물
+            "FID_INPUT_ISCD":         code,   # 예: .DJI
+            "FID_INPUT_DATE_1":       (today - timedelta(days=7)).strftime("%Y%m%d"),
+            "FID_INPUT_DATE_2":       today.strftime("%Y%m%d"),
+            "FID_PERIOD_DIV_CODE":    "D",
+        }
+        try:
+            async with self._session.get(url, headers=headers, params=params, ssl=False) as resp:
+                body = await resp.json()
+                log.debug(f"[해외] 지수/환율 원본 응답 [{div}:{code}]: {body.get('rt_cd')} {body.get('output1')}")
+                if body.get("rt_cd") not in (None, "0"):
+                    log.warning(f"[해외] 지수/환율 오류 [{div}:{code}]: {body.get('msg_cd')} {body.get('msg1')}")
+                    return None
+                out = body.get("output1", {})
+                if isinstance(out, list):
+                    out = out[0] if out else {}
+                return parse_overseas_chart(out, div, code)
+        except Exception as e:
+            log.error(f"[해외] 지수/환율 조회 실패 [{div}:{code}]: {e}")
+            return None
+
+    def _overseas_item_is_live(self, item: dict) -> bool:
+        """이 해외 항목을 지금 빠르게 조회해야 하는지.
+        - 해외주식: 그 거래소 정규장(±10분)일 때만
+        - 해외지수(N): 미국장 시간대를 기준으로 판단(나스닥/S&P/다우가 주 용도)
+        - 환율(X)/금(S): 거의 24시간 움직이므로 항상"""
+        if item["kind"] == "stock":
+            return is_overseas_market_open(item["market"])
+        if item["market"] == "N":
+            return is_overseas_market_open("NAS")
+        return True
+
+    # ── 해외 시세 polling 루프 (독립 태스크) ──── v1.5.0(2026-12) 신규
+    async def _run_overseas_poll(self):
+        """해외 항목을 주기적으로 조회.
+        장이 열린 항목은 매 회차(기본 30초) 조회, 닫힌 항목은 OVERSEAS_IDLE_POLL(10분)마다만 조회.
+        시작 직후 1회는 모든 항목을 조회해서 재시작 직후에도 마지막 종가가 바로 뜨게 함."""
+        await asyncio.sleep(12)  # 다른 태스크들과 토큰 요청 시점이 겹치지 않게 살짝 늦게 시작
+        last_fetch: dict[str, float] = {}
+
+        while True:
+            try:
+                now_mono = time.monotonic()
+                for entity_name, item in list(self._overseas.items()):
+                    live = self._overseas_item_is_live(item)
+                    due = now_mono - last_fetch.get(entity_name, -1e9) >= OVERSEAS_IDLE_POLL
+                    if not live and not due:
+                        continue
+                    if item["kind"] == "stock":
+                        data = await self._fetch_overseas_stock(item["market"], item["code"])
+                    else:
+                        data = await self._fetch_overseas_chart(item["market"], item["code"])
+                    # 실패해도 시도 시각은 기록 - 잘못된 코드가 장외에 30초마다 계속 호출되는 것 방지
+                    last_fetch[entity_name] = now_mono
+                    if data:
+                        data["market_open"] = live
+                        self._notify(entity_name, data)
+                        log.debug(f"[해외] {entity_name} = {data['price']} ({data['change_rate']:+.2f}%)")
+                    await asyncio.sleep(0.5)  # KIS 초당 호출 제한 방어
+            except asyncio.CancelledError:
+                log.info("해외 시세 polling 태스크 종료")
+                break
+            except Exception as e:
+                log.error(f"해외 시세 polling 오류: {e}")
+
+            await asyncio.sleep(self._overseas_poll)
 
     # ── 이동평균(MA) polling 루프 (독립 태스크) ──── v1.5.0 신규
     async def _run_ma_poll(self):

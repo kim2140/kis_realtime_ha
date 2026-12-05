@@ -1,3 +1,10 @@
+# v1.5.0
+# [버전 히스토리 - 내림차순]
+#   v1.5.0 (2026-12-06): 해외 시세 Sensor(KisOverseasSensor) 추가
+#   v1.4.0: MA Sensor 정식 릴리즈
+#   v1.11.0(개발번호): 수급 필드 investor_ 접두사 통일
+#   v1.0.0: 최초 작성
+#
 # v1.0.0
 # KIS 실시간 주식 시세 Sensor Entity
 # ─────────────────────────────────────────────────────────────────────────────
@@ -39,6 +46,11 @@
 #   같은 register_callback 패턴을 그대로 재사용 - entity_id는 sensor.kis_{code}_ma{기간}
 #   형태(예: sensor.kis_069500_ma20).
 # [v1.4.0] 정식 릴리즈 확정 (버전 번호 정리만, 코드 변경 없음)
+# [v1.5.0 (2026-12-06)] 해외 시세 Sensor (KisOverseasSensor) 신규
+#   해외주식은 sensor.kis_{티커 소문자} (예: sensor.kis_nvda, 단위=거래소 통화 USD 등),
+#   해외지수/환율/금은 sensor.kis_{코드 정리값} (예: .DJI → sensor.kis_dji).
+#   속성 이름(change/change_rate/sign/prev_close)을 국내 센서와 똑같이 맞춰서, SmallTV 화면과
+#   기존 자동화가 국내/해외 구분 없이 같은 방식으로 읽을 수 있게 함.
 # ─────────────────────────────────────────────────────────────────────────────
 
 from __future__ import annotations
@@ -50,7 +62,10 @@ from homeassistant.config_entries import ConfigEntry
 from homeassistant.core import HomeAssistant, callback
 from homeassistant.helpers.entity_platform import AddEntitiesCallback
 
-from .const import DOMAIN, CONF_STOCKS, CONF_INDEXES, CONF_MAS
+from .const import (
+    DOMAIN, CONF_STOCKS, CONF_INDEXES, CONF_MAS,
+    CONF_OVERSEAS, OVERSEAS_EXCHANGES, OVERSEAS_CHART_DIVS,  # v1.5.0(2026-12)
+)
 from .coordinator import KisRealtimeCoordinator
 
 log = logging.getLogger(__name__)
@@ -103,11 +118,24 @@ async def async_setup_entry(
             )
         )
 
+    # v1.5.0(2026-12): 해외 시세 센서
+    for item in cfg.get(CONF_OVERSEAS, []):
+        entities.append(
+            KisOverseasSensor(
+                coordinator,
+                item["kind"],
+                item["market"],
+                item["code"],
+                item["entity"],
+                item.get("friendly_name", ""),
+            )
+        )
+
     if entities:
         log.info(
             f"sensor 생성: {len(entities)}개 "
             f"(종목 {len(cfg.get(CONF_STOCKS,[]))}개 / 지수 {len(cfg.get(CONF_INDEXES,[]))}개 / "
-            f"MA {len(cfg.get(CONF_MAS,[]))}개)"
+            f"MA {len(cfg.get(CONF_MAS,[]))}개 / 해외 {len(cfg.get(CONF_OVERSEAS,[]))}개)"
         )
     else:
         log.warning("생성할 sensor가 없습니다. 종목/지수를 먼저 추가해주세요.")
@@ -367,3 +395,97 @@ class KisMovingAverageSensor(SensorEntity):
             "data_points": self._data.get("data_points", 0),
             "last_calc":   self._data.get("last_calc", ""),
         }
+class KisOverseasSensor(SensorEntity):
+    """[v1.5.0 (2026-12) 신규] 해외 시세 Sensor - 해외주식(kind="stock") 또는
+    해외지수/환율/금(kind="chart"). 값은 coordinator._run_overseas_poll()이 채워줌.
+    등록/콜백 구조는 기존 국내 Sensor와 동일(register_callback 패턴 재사용)."""
+
+    _attr_state_class     = SensorStateClass.MEASUREMENT
+    _attr_should_poll     = False
+    _attr_has_entity_name = False
+
+    def __init__(
+        self,
+        coordinator: KisRealtimeCoordinator,
+        kind: str,
+        market: str,
+        code: str,
+        entity_name: str,
+        friendly_name: str = "",
+    ):
+        self._coordinator = coordinator
+        self._kind        = kind
+        self._market      = market
+        self._code        = code
+        self._entity_name = entity_name
+        self._data: dict  = {}
+
+        # 국내 Sensor와 같은 entity_id 고정 방식 (unique_id + suggested_object_id + entity_id)
+        self._attr_unique_id           = f"kis_{entity_name}"
+        self._attr_suggested_object_id = f"kis_{entity_name}"
+        self.entity_id                 = f"sensor.kis_{entity_name}"
+        self._attr_name = friendly_name if friendly_name else f"[KIS] {code}"
+
+        if kind == "stock":
+            # 거래소별 통화 (NAS/NYS/AMS → USD, HKS → HKD ...)
+            self._attr_native_unit_of_measurement = OVERSEAS_EXCHANGES.get(market, ("", "USD"))[1]
+            self._attr_icon = "mdi:earth"
+        else:
+            # 지수=pt, 환율/금=단위 미확정이라 None (잘못된 단위가 통계에 박히는 것 방지)
+            self._attr_native_unit_of_measurement = OVERSEAS_CHART_DIVS.get(market, ("", None))[1]
+            self._attr_icon = "mdi:chart-areaspline"
+
+    async def async_added_to_hass(self):
+        """HA에 등록될 때 coordinator 콜백 연결"""
+        self._coordinator.register_callback(self._entity_name, self._on_data)
+        if self._entity_name in self._coordinator.data:
+            self._data = self._coordinator.data[self._entity_name]
+
+    async def async_will_remove_from_hass(self):
+        """HA에서 제거될 때 콜백 해제"""
+        self._coordinator.unregister_callback(self._entity_name, self._on_data)
+
+    @callback
+    def _on_data(self, data: dict):
+        """Coordinator에서 데이터 수신 시 HA 상태 갱신"""
+        self._data = data
+        self.async_write_ha_state()
+
+    @property
+    def native_value(self):
+        return self._data.get("price")
+
+    @property
+    def extra_state_attributes(self):
+        if not self._data:
+            return {}
+        t = self._data.get("time", "")
+        time_fmt = f"{t[0:2]}:{t[2:4]}:{t[4:6]}" if len(t) >= 6 else t
+        attrs = {
+            "symbol":      self._data.get("symbol", self._code),
+            "kind":        self._kind,
+            "market":      self._market,
+            "time":        time_fmt,          # 이 통합이 마지막으로 받은 시각(KST)
+            "change":      self._data.get("change"),
+            "change_rate": self._data.get("change_rate"),
+            "sign":        self._data.get("sign"),
+            "prev_close":  self._data.get("prev_close"),
+            "acc_volume":  self._data.get("acc_volume"),
+            "market_open": self._data.get("market_open", False),
+            "is_overseas": True,
+        }
+        if self._kind == "stock":
+            attrs.update({
+                "currency":   self._data.get("currency"),
+                "acc_amount": self._data.get("acc_amount"),
+                "orderable":  self._data.get("orderable"),
+            })
+        else:
+            attrs.update({
+                "name": self._data.get("name", ""),
+                "open": self._data.get("open"),
+                "high": self._data.get("high"),
+                "low":  self._data.get("low"),
+            })
+        attrs["last_updated"] = datetime.now().isoformat()
+        return attrs

@@ -1,3 +1,10 @@
+# v1.5.0
+# [버전 히스토리 - 내림차순]
+#   v1.5.0 (2026-12-06): 해외 시세 설정(overseas/overseas_poll_sec) 전달 + 삭제 시 registry 정리 대상 포함
+#   v1.4.0: MA 정식 릴리즈
+#   v1.3.0: 수급 polling 간격 전달
+#   v1.0.0: 최초 작성
+#
 # v1.0.0
 # KIS 실시간 주식 시세 Custom Integration
 # - HA UI에서 App Key/Secret 입력 (config_flow)
@@ -24,6 +31,7 @@ from .const import (
     CONF_THROTTLE_SEC, CONF_INDEX_POLL, CONF_INVESTOR_POLL,
     DEFAULT_THROTTLE_SEC, DEFAULT_INDEX_POLL, DEFAULT_INVESTOR_POLL,
     CONF_MAS, CONF_MA_POLL, DEFAULT_MA_POLL,
+    CONF_OVERSEAS, CONF_OVERSEAS_POLL, DEFAULT_OVERSEAS_POLL,  # v1.5.0(2026-12): 해외 시세
 )
 from .coordinator import KisRealtimeCoordinator
 
@@ -48,10 +56,12 @@ async def async_setup_entry(hass: HomeAssistant, entry: ConfigEntry) -> bool:
         "stocks":          cfg.get(CONF_STOCKS, []),
         "indexes":         cfg.get(CONF_INDEXES, []),
         "moving_averages": cfg.get(CONF_MAS, []),  # v1.5.0
+        "overseas":        cfg.get(CONF_OVERSEAS, []),  # v1.5.0(2026-12): 해외 시세
         CONF_THROTTLE_SEC: cfg.get(CONF_THROTTLE_SEC, DEFAULT_THROTTLE_SEC),
         CONF_INDEX_POLL:   cfg.get(CONF_INDEX_POLL,   DEFAULT_INDEX_POLL),
         CONF_INVESTOR_POLL: cfg.get(CONF_INVESTOR_POLL, DEFAULT_INVESTOR_POLL),  # v1.3.0
         CONF_MA_POLL:      cfg.get(CONF_MA_POLL, DEFAULT_MA_POLL),  # v1.5.0
+        CONF_OVERSEAS_POLL: cfg.get(CONF_OVERSEAS_POLL, DEFAULT_OVERSEAS_POLL),  # v1.5.0(2026-12)
     })
 
     hass.data[DOMAIN][entry.entry_id] = coordinator
@@ -63,7 +73,7 @@ async def async_setup_entry(hass: HomeAssistant, entry: ConfigEntry) -> bool:
     log.info(
         f"KIS 실시간 시세 통합 시작 완료 "
         f"(종목 {len(cfg.get(CONF_STOCKS,[]))}개 / 지수 {len(cfg.get(CONF_INDEXES,[]))}개 / "
-        f"MA {len(cfg.get(CONF_MAS,[]))}개)"
+        f"MA {len(cfg.get(CONF_MAS,[]))}개 / 해외 {len(cfg.get(CONF_OVERSEAS,[]))}개)"
     )
     return True
 
@@ -83,7 +93,9 @@ async def _async_update_listener(hass: HomeAssistant, entry: ConfigEntry):
     active_stocks  = {f"kis_{s['entity']}" for s in cfg.get(CONF_STOCKS, [])}
     active_indexes = {f"kis_{i['entity']}" for i in cfg.get(CONF_INDEXES, [])}
     active_mas     = {f"kis_{m['entity']}" for m in cfg.get(CONF_MAS, [])}  # v1.5.0
-    active_entities = active_stocks | active_indexes | active_mas
+    # v1.5.0(2026-12): 해외 항목도 포함 - 안 하면 해외 항목을 저장하는 순간 registry에서 지워짐
+    active_overseas = {f"kis_{o['entity']}" for o in cfg.get(CONF_OVERSEAS, [])}
+    active_entities = active_stocks | active_indexes | active_mas | active_overseas
 
     # entity registry에서 삭제된 sensor 제거
     ent_reg = er.async_get(hass)

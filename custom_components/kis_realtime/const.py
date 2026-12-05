@@ -1,3 +1,11 @@
+# v1.5.0
+# [버전 히스토리 - 내림차순]
+#   v1.5.0 (2026-12-06): 해외 시세(미국 등 해외주식 + 해외지수/환율/금) 상수 추가
+#   v1.4.1 (2026-11-07): 토큰 발급 경쟁 방지 (coordinator.py)
+#   v1.4.0: 이동평균선(MA) 정식 릴리즈
+#   v1.3.x: 수급(기관/외국인/개인) 조회
+#   v1.0.0: 최초 작성
+#
 # v1.0.0
 # KIS 실시간 주식 시세 Custom Integration 상수 정의
 # v1.1.0: 업데이트 간격 설정 추가
@@ -88,6 +96,58 @@ NAVER_INVESTOR_URL = "https://finance.naver.com/sise/investorDealTrendDay.naver?
 # 같은 이유로 막힐 가능성을 대비함. code는 INDEX_MARKET_MAP으로 이미 있는
 # "KOSPI"/"KOSDAQ" 문자열을 그대로 재사용 - 별도 매핑 불필요.
 NAVER_INDEX_DAY_URL = "https://finance.naver.com/sise/sise_index_day.naver?code={code}&page={page}"
+
+# ─────────────────────────────────────────────────────────────────────────────
+# v1.5.0: 해외 시세 (해외주식 + 해외지수/환율/금)
+#   [개요] 지금까지는 국내만 지원했는데, SmallTV 주식 화면에서 미국 주식/나스닥 등을
+#   같이 보려고 추가. 국내와 같은 앱키·같은 access token을 그대로 씀(새 가입 없음).
+#   해외는 WebSocket 대신 REST polling만 사용 - 국내 WebSocket 루프와 완전히 분리된
+#   별도 태스크(_run_overseas_poll)라 해외 쪽이 실패해도 국내 센서에는 영향 없음.
+#   [출처] 한국투자증권 공식 예제 저장소(koreainvestment/open-trading-api)
+#     - examples_llm/overseas_stock/price/  → 해외주식 현재체결가 HHDFS00000300
+#       응답 필드: rsym/zdiv/base(전일종가)/pvol/last(현재가)/sign/diff/rate/tvol/tamt/ordy
+#       거래소코드: NAS/NYS/AMS/HKS/TSE/SHS/SZS/HSX/HNX (+ BAY/BAQ/BAA 미국 주간거래)
+#     - examples_llm/overseas_stock/inquire_daily_chartprice/ → FHKST03030100
+#       시장구분: N=해외지수, X=환율, I=국채, S=금선물 / 예제 지수코드 ".DJI"(다우)
+#       output1 필드: ovrs_nmix_prpr(현재가)/ovrs_nmix_prdy_vrss/prdy_ctrt/
+#       ovrs_nmix_prdy_clpr(전일종가)/hts_kor_isnm(한글명) 등
+#   ⚠ 나스닥(COMP)·S&P500(SPX) 같은 ".DJI" 외 지수코드와 환율·금 코드는 공식 마스터
+#     파일(frgn_code.mst)을 직접 받아보지 못해 미검증 - 코드는 사용자가 자유 입력하고,
+#     원본 응답을 log.debug로 남겨서 틀리면 로그로 바로 확인할 수 있게 함.
+CONF_OVERSEAS      = "overseas"           # 해외 항목 목록 (kind="stock"|"chart" / market=거래소코드 또는 시장구분 / code / entity / friendly_name)
+CONF_OVERSEAS_POLL = "overseas_poll_sec"  # 해외 시세 조회 간격 (초, 해외장 열려있을 때)
+DEFAULT_OVERSEAS_POLL = 30
+MIN_OVERSEAS_POLL     = 10
+MAX_OVERSEAS_POLL     = 300
+OVERSEAS_IDLE_POLL    = 600   # 해외장 닫혀 있을 때 조회 간격 (초) - API 호출 절약
+
+TR_OVERSEAS_PRICE  = "HHDFS00000300"   # 해외주식 현재체결가
+TR_OVERSEAS_CHART  = "FHKST03030100"   # 해외주식 종목/지수/환율 기간별시세 (지수·환율·금 현재가용)
+
+# 해외주식 거래소코드 → (표시 이름, 통화, 거래소 시간대, 정규장 시작, 정규장 종료)
+#   시간대를 IANA 이름으로 두면 미국 서머타임이 자동 반영됨 (KST로 하드코딩하면 1년에 두 번 틀림)
+OVERSEAS_EXCHANGES = {
+    "NAS": ("나스닥",      "USD", "America/New_York", (9, 30), (16, 0)),
+    "NYS": ("뉴욕",        "USD", "America/New_York", (9, 30), (16, 0)),
+    "AMS": ("아멕스",      "USD", "America/New_York", (9, 30), (16, 0)),
+    "HKS": ("홍콩",        "HKD", "Asia/Hong_Kong",   (9, 30), (16, 0)),
+    "TSE": ("도쿄",        "JPY", "Asia/Tokyo",       (9, 0),  (15, 30)),
+    "SHS": ("상해",        "CNY", "Asia/Shanghai",    (9, 30), (15, 0)),
+    "SZS": ("심천",        "CNY", "Asia/Shanghai",    (9, 30), (15, 0)),
+    "HSX": ("호치민",      "VND", "Asia/Ho_Chi_Minh", (9, 0),  (15, 0)),
+    "HNX": ("하노이",      "VND", "Asia/Ho_Chi_Minh", (9, 0),  (15, 0)),
+}
+
+# 해외지수/환율/금 시장구분 (FID_COND_MRKT_DIV_CODE) → (표시 이름, 단위)
+#   단위를 확신할 수 없는 환율/금은 None으로 둬서 잘못된 단위가 HA 통계에 박히지 않게 함
+OVERSEAS_CHART_DIVS = {
+    "N": ("해외지수", "pt"),
+    "X": ("환율",     None),
+    "S": ("금선물",   None),
+}
+
+# 해외지수 입력 예시(설정 화면 안내용). ".DJI"만 공식 예제로 확인된 값.
+OVERSEAS_INDEX_EXAMPLES = ".DJI(다우, 공식 예제 확인) / COMP(나스닥 종합)·SPX(S&P500)·NDX(나스닥100)는 미검증"
 
 DOMAIN = "kis_realtime"
 

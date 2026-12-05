@@ -1,3 +1,10 @@
+# v1.5.0
+# [버전 히스토리 - 내림차순]
+#   v1.5.0 (2026-12-06): "해외 시세 추가" 메뉴 + 해외 조회 간격 슬라이더 + 삭제 목록에 해외 포함
+#   v1.4.0: MA 정식 릴리즈
+#   v1.7.1(개발번호): entity 이름을 종목코드로 단순화
+#   v1.0.0: 최초 작성
+#
 # v1.0.0
 # KIS 실시간 주식 시세 Config Flow
 # ─────────────────────────────────────────────────────────────────────────────
@@ -21,7 +28,14 @@
 #   - "10,20,60,200"이 미리 채워져 있으면 안 건드리고 그대로 제출할 위험이 있어서
 #     기본값 없이 빈 칸으로 시작하도록 변경 - Required라 빈 채로는 제출 자체가 안 됨.
 # [v1.4.0] 정식 릴리즈 확정 (버전 번호 정리만, 코드 변경 없음)
+# [v1.5.0 (2026-12-06)] 해외 시세 추가 메뉴
+#   - 한 화면에서 "시장"(해외주식 거래소 9곳 또는 해외지수/환율/금)과 코드를 입력 →
+#     다음 화면에서 표시 이름 확인. 해외주식은 티커를 대문자로 정리(nvda → NVDA).
+#   - entity는 코드를 소문자+밑줄로 정리해서 자동 결정 (NVDA → sensor.kis_nvda, .DJI → sensor.kis_dji).
+#     국내/지수/MA/해외 전체에서 이름이 겹치면 추가를 막음(unique_id 충돌 방지).
 # ─────────────────────────────────────────────────────────────────────────────
+
+import re
 
 import voluptuous as vol
 from homeassistant import config_entries
@@ -42,7 +56,30 @@ from .const import (
     MIN_INVESTOR_POLL, MAX_INVESTOR_POLL,
     MIN_MA_POLL, MAX_MA_POLL,
     MA_MIN_PERIOD, MA_MAX_PERIOD,
+    # v1.5.0(2026-12): 해외 시세
+    CONF_OVERSEAS, CONF_OVERSEAS_POLL, DEFAULT_OVERSEAS_POLL,
+    MIN_OVERSEAS_POLL, MAX_OVERSEAS_POLL,
+    OVERSEAS_EXCHANGES, OVERSEAS_CHART_DIVS, OVERSEAS_INDEX_EXAMPLES,
 )
+
+
+def overseas_entity_slug(code: str) -> str:
+    """v1.5.0(2026-12) - 해외 코드 → entity 이름 (NVDA → nvda, .DJI → dji, FX@KRW → fx_krw).
+    HA entity_id에 쓸 수 없는 문자는 밑줄로 바꾸고 앞뒤 밑줄은 제거."""
+    return re.sub(r"[^a-z0-9]+", "_", str(code).strip().lower()).strip("_")
+
+
+def overseas_market_options() -> list[dict]:
+    """v1.5.0(2026-12) - 해외 추가 화면의 "시장" 선택지 (value = "stock:NAS" / "chart:N")"""
+    opts = [
+        {"value": f"stock:{k}", "label": f"해외주식 - {v[0]} ({k}, {v[1]})"}
+        for k, v in OVERSEAS_EXCHANGES.items()
+    ]
+    opts += [
+        {"value": f"chart:{k}", "label": f"{v[0]} ({k})"}
+        for k, v in OVERSEAS_CHART_DIVS.items()
+    ]
+    return opts
 
 
 async def _validate_kis_key(app_key: str, app_secret: str, url_base: str) -> bool:
@@ -138,7 +175,7 @@ class KisRealtimeConfigFlow(config_entries.ConfigFlow, domain=DOMAIN):
             self._data.update(user_input)
             return self.async_create_entry(
                 title="KIS 실시간 주식 시세",
-                data={**self._data, CONF_STOCKS: [], CONF_INDEXES: []},
+                data={**self._data, CONF_STOCKS: [], CONF_INDEXES: [], CONF_OVERSEAS: []},
             )
         return self.async_show_form(
             step_id="interval",
@@ -153,6 +190,10 @@ class KisRealtimeConfigFlow(config_entries.ConfigFlow, domain=DOMAIN):
                 vol.Optional(CONF_INVESTOR_POLL, default=DEFAULT_INVESTOR_POLL):
                     selector.NumberSelector(selector.NumberSelectorConfig(
                         min=MIN_INVESTOR_POLL, max=MAX_INVESTOR_POLL, step=10, mode="slider")),
+                # v1.5.0(2026-12): 해외 시세 조회 간격 (해외장 열려 있을 때)
+                vol.Optional(CONF_OVERSEAS_POLL, default=DEFAULT_OVERSEAS_POLL):
+                    selector.NumberSelector(selector.NumberSelectorConfig(
+                        min=MIN_OVERSEAS_POLL, max=MAX_OVERSEAS_POLL, step=5, mode="slider")),
             }),
         )
 
@@ -175,6 +216,9 @@ class KisRealtimeOptionsFlow(config_entries.OptionsFlow):
         self._poll     = opts.get(CONF_INDEX_POLL, DEFAULT_INDEX_POLL)
         self._investor_poll = opts.get(CONF_INVESTOR_POLL, DEFAULT_INVESTOR_POLL)  # v1.8.0
         self._ma_poll  = opts.get(CONF_MA_POLL, DEFAULT_MA_POLL)  # v1.5.0
+        self._overseas = list(opts.get(CONF_OVERSEAS, []))  # v1.5.0(2026-12)
+        self._overseas_poll = opts.get(CONF_OVERSEAS_POLL, DEFAULT_OVERSEAS_POLL)  # v1.5.0(2026-12)
+        self._pending_overseas: dict = {}  # v1.5.0(2026-12): 해외 추가 1→2단계 사이 임시 저장
         self._pending_code     = ""
         self._pending_entity   = ""
         self._pending_friendly = ""
@@ -190,7 +234,18 @@ class KisRealtimeOptionsFlow(config_entries.OptionsFlow):
             CONF_INDEX_POLL:   int(self._poll),
             CONF_INVESTOR_POLL: int(self._investor_poll),  # v1.8.0
             CONF_MA_POLL:      int(self._ma_poll),  # v1.5.0
+            CONF_OVERSEAS:     self._overseas,  # v1.5.0(2026-12)
+            CONF_OVERSEAS_POLL: int(self._overseas_poll),  # v1.5.0(2026-12)
         })
+
+    def _all_entity_names(self) -> set[str]:
+        """v1.5.0(2026-12) - 국내/지수/MA/해외 전체 entity 이름 (중복 추가 방지용)"""
+        return (
+            {s["entity"] for s in self._stocks}
+            | {i["entity"] for i in self._indexes}
+            | {m["entity"] for m in self._mas}
+            | {o["entity"] for o in self._overseas}
+        )
 
     async def async_step_init(self, user_input=None):
         return await self.async_step_menu()
@@ -202,6 +257,7 @@ class KisRealtimeOptionsFlow(config_entries.OptionsFlow):
             if action == "add_stock":  return await self.async_step_add_stock_code()
             if action == "add_index":  return await self.async_step_add_index()
             if action == "add_ma":     return await self.async_step_add_ma()  # v1.5.0
+            if action == "add_overseas": return await self.async_step_add_overseas()  # v1.5.0(2026-12)
             if action == "remove":     return await self.async_step_remove()
             if action == "interval":   return await self.async_step_interval()
             return self._save()
@@ -210,6 +266,7 @@ class KisRealtimeOptionsFlow(config_entries.OptionsFlow):
         stock_list = ", ".join(f"sensor.kis_{s['entity']}" for s in self._stocks) or "없음"
         index_list = ", ".join(f"sensor.kis_{i['entity']}" for i in self._indexes) or "없음"
         ma_list    = ", ".join(f"sensor.kis_{m['entity']}" for m in self._mas) or "없음"  # v1.5.0
+        overseas_list = ", ".join(f"sensor.kis_{o['entity']}" for o in self._overseas) or "없음"  # v1.5.0(2026-12)
 
         return self.async_show_form(
             step_id="menu",
@@ -219,13 +276,15 @@ class KisRealtimeOptionsFlow(config_entries.OptionsFlow):
                         {"value": "add_stock", "label": "종목 추가 (ETF/개별주)"},
                         {"value": "add_index", "label": "지수 추가 (코스피/코스닥)"},
                         {"value": "add_ma",    "label": "이동평균선(MA) 추가"},  # v1.5.0
-                        {"value": "remove",    "label": "종목/지수/MA 삭제"},
-                        {"value": "interval",  "label": f"업데이트 간격 조정 (종목 {int(self._throttle)}초 / 지수 {int(self._poll)}초 / 수급 {int(self._investor_poll)}초 / MA {int(self._ma_poll)}초)"},
+                        {"value": "add_overseas", "label": "해외 시세 추가 (미국 주식 / 해외지수 / 환율 / 금)"},  # v1.5.0(2026-12)
+                        {"value": "remove",    "label": "종목/지수/MA/해외 삭제"},
+                        {"value": "interval",  "label": f"업데이트 간격 조정 (종목 {int(self._throttle)}초 / 지수 {int(self._poll)}초 / 수급 {int(self._investor_poll)}초 / MA {int(self._ma_poll)}초 / 해외 {int(self._overseas_poll)}초)"},
                         {"value": "save",      "label": "저장"},
                     ], mode="list")
                 ),
             }),
-            description_placeholders={"stocks": stock_list, "indexes": index_list, "mas": ma_list},
+            description_placeholders={"stocks": stock_list, "indexes": index_list, "mas": ma_list,
+                                      "overseas": overseas_list},
         )
 
     async def async_step_add_stock_code(self, user_input=None):
@@ -353,6 +412,58 @@ class KisRealtimeOptionsFlow(config_entries.OptionsFlow):
             },
         )
 
+    async def async_step_add_overseas(self, user_input=None):
+        """v1.5.0(2026-12) 해외 시세 추가 1단계: 시장 선택 + 코드 입력
+        - 해외주식: 거래소 + 티커 (예: 나스닥 + NVDA, 아멕스 + TQQQ)
+        - 해외지수/환율/금: 시장구분 + 코드 (예: 해외지수 + .DJI)"""
+        errors = {}
+        if user_input is not None:
+            kind, market = user_input["market"].split(":", 1)
+            code = str(user_input["code"]).strip()
+            if kind == "stock":
+                code = code.upper()  # 티커는 대문자가 표준
+            entity = overseas_entity_slug(code)
+            if not code or not entity:
+                errors["code"] = "invalid_code"
+            elif entity in self._all_entity_names():
+                errors["code"] = "already_exists"
+            else:
+                self._pending_overseas = {"kind": kind, "market": market, "code": code, "entity": entity}
+                return await self.async_step_add_overseas_confirm()
+
+        return self.async_show_form(
+            step_id="add_overseas",
+            data_schema=vol.Schema({
+                vol.Required("market", default="stock:NAS"): selector.SelectSelector(
+                    selector.SelectSelectorConfig(options=overseas_market_options(), mode="dropdown")),
+                vol.Required("code"): str,
+            }),
+            errors=errors,
+            description_placeholders={
+                "example": f"해외주식 예) NVDA, AAPL (TQQQ는 나스닥 상장) / 해외지수 예) {OVERSEAS_INDEX_EXAMPLES}"
+            },
+        )
+
+    async def async_step_add_overseas_confirm(self, user_input=None):
+        """v1.5.0(2026-12) 해외 시세 추가 2단계: 표시 이름 확인·수정"""
+        p = self._pending_overseas
+        if user_input is not None:
+            friendly = user_input.get("friendly_name", "").strip() or p["code"]
+            self._overseas.append({**p, "friendly_name": friendly})
+            self._pending_overseas = {}
+            return await self.async_step_menu()
+
+        return self.async_show_form(
+            step_id="add_overseas_confirm",
+            data_schema=vol.Schema({
+                vol.Optional("friendly_name", default=p["code"]): str,
+            }),
+            description_placeholders={
+                "code":   f"{p['market']}:{p['code']}",
+                "sensor": f"sensor.kis_{p['entity']}",
+            },
+        )
+
     async def async_step_add_index(self, user_input=None):
         """지수 추가 1단계: 코스피/코스닥 선택"""
         if user_input is not None:
@@ -417,6 +528,7 @@ class KisRealtimeOptionsFlow(config_entries.OptionsFlow):
             self._poll     = user_input[CONF_INDEX_POLL]
             self._investor_poll = user_input[CONF_INVESTOR_POLL]  # v1.8.0
             self._ma_poll  = user_input[CONF_MA_POLL]  # v1.5.0
+            self._overseas_poll = user_input.get(CONF_OVERSEAS_POLL, self._overseas_poll)  # v1.5.0(2026-12)
             return await self.async_step_menu()
 
         return self.async_show_form(
@@ -436,6 +548,10 @@ class KisRealtimeOptionsFlow(config_entries.OptionsFlow):
                 vol.Optional(CONF_MA_POLL, default=int(self._ma_poll)):
                     selector.NumberSelector(selector.NumberSelectorConfig(
                         min=MIN_MA_POLL, max=MAX_MA_POLL, step=60, mode="slider")),
+                # v1.5.0(2026-12): 해외 시세 조회 간격 (해외장 열려 있을 때, 닫히면 10분 간격)
+                vol.Optional(CONF_OVERSEAS_POLL, default=int(self._overseas_poll)):
+                    selector.NumberSelector(selector.NumberSelectorConfig(
+                        min=MIN_OVERSEAS_POLL, max=MAX_OVERSEAS_POLL, step=5, mode="slider")),
             }),
         )
 
@@ -444,7 +560,8 @@ class KisRealtimeOptionsFlow(config_entries.OptionsFlow):
         all_items = (
             [{"value": f"stock:{s['code']}:{s['entity']}", "label": f"{s.get('friendly_name', s['entity'])} (sensor.kis_{s['entity']})"} for s in self._stocks] +
             [{"value": f"index:{i['code']}:{i['entity']}", "label": f"{i.get('friendly_name', i['entity'])} (sensor.kis_{i['entity']})"} for i in self._indexes] +
-            [{"value": f"ma:{m['entity']}", "label": f"{m.get('friendly_name', m['entity'])} (sensor.kis_{m['entity']})"} for m in self._mas]  # v1.5.0
+            [{"value": f"ma:{m['entity']}", "label": f"{m.get('friendly_name', m['entity'])} (sensor.kis_{m['entity']})"} for m in self._mas] +  # v1.5.0
+            [{"value": f"overseas:{o['entity']}", "label": f"{o.get('friendly_name', o['entity'])} (sensor.kis_{o['entity']})"} for o in self._overseas]  # v1.5.0(2026-12)
         )
         if not all_items:
             return await self.async_step_menu()
@@ -454,6 +571,7 @@ class KisRealtimeOptionsFlow(config_entries.OptionsFlow):
             self._stocks  = [s for s in self._stocks  if f"stock:{s['code']}:{s['entity']}" not in to_remove]
             self._indexes = [i for i in self._indexes if f"index:{i['code']}:{i['entity']}" not in to_remove]
             self._mas     = [m for m in self._mas     if f"ma:{m['entity']}" not in to_remove]  # v1.5.0
+            self._overseas = [o for o in self._overseas if f"overseas:{o['entity']}" not in to_remove]  # v1.5.0(2026-12)
             # 삭제 즉시 저장 → __init__.py의 _async_update_listener가 entity registry 정리
             return self._save()
 
