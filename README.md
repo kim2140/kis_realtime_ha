@@ -4,7 +4,7 @@
 
 [![hacs_badge](https://img.shields.io/badge/HACS-Custom-orange.svg)](https://github.com/hacs/integration)
 [![HA Version](https://img.shields.io/badge/Home%20Assistant-2023.1%2B-blue)](https://www.home-assistant.io/)
-[![Version](https://img.shields.io/badge/Version-1.5.0-green)]()
+[![Version](https://img.shields.io/badge/Version-1.6.0-green)]()
 
 Real-time Korean stock/ETF prices and KOSPI/KOSDAQ index via KIS (Korea Investment & Securities) API as Home Assistant sensors.
 
@@ -114,6 +114,15 @@ Integration → KIS 실시간 주식 시세 → **⚙️ Configure**
 #### Remove Stock / Index / MA / Overseas
 1. Select **종목/지수/MA/해외 삭제**
 2. Check items to remove → Submit → removed immediately
+
+#### Change API key 🆕 (v1.6.0)
+If you re-registered your KIS app and the App Key changed, replace the key without deleting the integration.
+1. Select **API 키 변경 (App Key / App Secret)**
+2. Enter the new App Key / App Secret (password fields) → Submit
+3. The key is verified against KIS before saving; the integration then reloads (quotes resume within 1–2 min)
+   - A wrong key shows an error and keeps the existing settings
+   - Your stocks / indices / MAs / overseas items are kept
+   - Save any other pending changes in the same dialog first — they are not applied by this menu
 
 ---
 
@@ -240,6 +249,7 @@ history was retrieved that cycle, not that the value is wrong.
 **App Key error**
 - Verify App Key/Secret on KIS Developers
 - Confirm Open API service is activated
+- Re-registered your KIS app? The old key stops working → use **API 키 변경** in the configure menu (v1.6.0)
 
 **`investor_institution_buy` is 0 or looks wrong** 🆕
 - Supply/demand polling has up to 5 minutes (default) delay — wait a bit

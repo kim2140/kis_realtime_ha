@@ -2,7 +2,7 @@
 
 [![hacs_badge](https://img.shields.io/badge/HACS-Custom-orange.svg)](https://github.com/hacs/integration)
 [![HA Version](https://img.shields.io/badge/Home%20Assistant-2023.1%2B-blue)](https://www.home-assistant.io/)
-[![Version](https://img.shields.io/badge/Version-1.5.0-green)]()
+[![Version](https://img.shields.io/badge/Version-1.6.0-green)]()
 
 한국투자증권(KIS) API를 사용하여 국내 주식/ETF 실시간 시세, 코스피/코스닥 지수, 해외 주식·해외지수 시세를 Home Assistant sensor로 제공합니다.
 
@@ -113,6 +113,15 @@
 #### 종목/지수/MA/해외 삭제
 1. **종목/지수/MA/해외 삭제** 선택
 2. 삭제할 항목 체크 후 Submit → 즉시 삭제
+
+#### API 키 변경 🆕 (v1.6.0)
+한국투자증권에서 앱을 새로 등록해 App Key가 바뀌었을 때, 통합을 지우지 않고 키만 바꿉니다.
+1. **API 키 변경 (App Key / App Secret)** 선택
+2. 새 App Key / App Secret 입력(비밀번호 칸이라 화면에 안 보임) → Submit
+3. KIS에 접속해 맞는 키인지 확인한 뒤 저장 → 통합이 자동으로 다시 시작(1~2분 안에 시세 수신)
+   - 틀린 키면 "App Key 또는 App Secret이 올바르지 않습니다"가 뜨고 기존 설정은 그대로
+   - 등록한 종목·지수·MA·해외 목록은 그대로 유지
+   - 이 메뉴에서 저장하면 같은 창에서 아직 '저장'하지 않은 다른 변경은 반영되지 않으니 먼저 저장하세요
 
 ---
 
@@ -236,6 +245,7 @@
 
 **App Key 오류**
 - KIS Developers에서 App Key/Secret 유효성 확인
+- 앱을 새로 등록했다면 옛 키는 막힘 → 구성 메뉴의 **API 키 변경**으로 새 키 입력 (v1.6.0)
 - 오픈API 서비스 신청 여부 확인
 
 **`investor_institution_buy`(기관 순매수) 값이 0이거나 이상한 경우** 🆕

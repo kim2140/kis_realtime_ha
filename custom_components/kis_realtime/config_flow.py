@@ -1,5 +1,12 @@
-# v1.5.0
+# v1.6.0
 # [버전 히스토리 - 내림차순]
+#   v1.6.0 (2026-12-21): 구성 메뉴에 "API 키 변경" 추가 (사용자 "API를 바꾸는 방법이 있나?" → "오케이 만들어줘")
+#     - 왜: 한투 앱을 새로 등록하면 옛 App Key가 막히는데, 지금까지는 키를 바꾸는 메뉴가 없어
+#           통합을 지우고 종목·지수·MA·해외 20개를 다시 등록해야 했음.
+#     - 새 키를 넣으면 KIS에 실제로 접속해(approval_key 발급) 맞는 키일 때만 저장 - 틀린 키로 덮어쓰는 것 방지.
+#     - 저장은 entry.data와 entry.options 둘 다(__init__이 {**data, **options}로 읽고, options에도 옛 키 복사본이 있어서
+#       한쪽만 바꾸면 옛 키가 이김). 한 번에 바꿔 재시작도 한 번만. 종목·지수·MA·해외 목록은 그대로.
+#     - 키 입력칸은 비밀번호 칸(화면에 안 보임). 키는 로그에 남기지 않음.
 #   v1.5.0 (2026-12-06): "해외 시세 추가" 메뉴 + 해외 조회 간격 슬라이더 + 삭제 목록에 해외 포함
 #   v1.4.0: MA 정식 릴리즈
 #   v1.7.1(개발번호): entity 이름을 종목코드로 단순화
@@ -260,6 +267,7 @@ class KisRealtimeOptionsFlow(config_entries.OptionsFlow):
             if action == "add_overseas": return await self.async_step_add_overseas()  # v1.5.0(2026-12)
             if action == "remove":     return await self.async_step_remove()
             if action == "interval":   return await self.async_step_interval()
+            if action == "change_key": return await self.async_step_change_key()  # v1.6.0
             return self._save()
 
         # 현재 등록 목록 표시 (sensor ID 형태로)
@@ -279,12 +287,46 @@ class KisRealtimeOptionsFlow(config_entries.OptionsFlow):
                         {"value": "add_overseas", "label": "해외 시세 추가 (미국 주식 / 해외지수 / 환율 / 금)"},  # v1.5.0(2026-12)
                         {"value": "remove",    "label": "종목/지수/MA/해외 삭제"},
                         {"value": "interval",  "label": f"업데이트 간격 조정 (종목 {int(self._throttle)}초 / 지수 {int(self._poll)}초 / 수급 {int(self._investor_poll)}초 / MA {int(self._ma_poll)}초 / 해외 {int(self._overseas_poll)}초)"},
+                        {"value": "change_key", "label": "API 키 변경 (App Key / App Secret)"},  # v1.6.0
                         {"value": "save",      "label": "저장"},
                     ], mode="list")
                 ),
             }),
             description_placeholders={"stocks": stock_list, "indexes": index_list, "mas": ma_list,
                                       "overseas": overseas_list},
+        )
+
+    async def async_step_change_key(self, user_input=None):
+        """v1.6.0 - App Key / App Secret 바꾸기.
+        KIS에 접속해 맞는 키인지 확인한 뒤 data·options를 한 번에 바꾸고 통합을 다시 시작함.
+        (주의) 이 메뉴에서 저장하면 같은 창에서 아직 '저장'하지 않은 종목 추가·삭제는 반영되지 않음 - 아래 안내문에 적어 둠."""
+        errors = {}
+        url_base = self._entry.data.get(CONF_URL_BASE) or KIS_REST_BASE_DEFAULT
+        if user_input is not None:
+            new_key = str(user_input.get(CONF_APP_KEY, "")).strip()
+            new_secret = str(user_input.get(CONF_APP_SECRET, "")).strip()
+            if not new_key or not new_secret:
+                errors["base"] = "invalid_auth"
+            elif not await _validate_kis_key(new_key, new_secret, url_base):
+                errors["base"] = "invalid_auth"   # 키 값은 메시지·로그에 안 남김
+            else:
+                new_keys = {CONF_APP_KEY: new_key, CONF_APP_SECRET: new_secret}
+                # data·options 둘 다 한 번에 갱신 → update listener가 한 번만 돌아 재시작 1회
+                self.hass.config_entries.async_update_entry(
+                    self._entry,
+                    data={**self._entry.data, **new_keys},
+                    options={**self._entry.options, **new_keys} if self._entry.options else self._entry.options,
+                )
+                return self.async_abort(reason="key_updated")
+
+        pw = selector.TextSelector(selector.TextSelectorConfig(type=selector.TextSelectorType.PASSWORD))
+        return self.async_show_form(
+            step_id="change_key",
+            data_schema=vol.Schema({
+                vol.Required(CONF_APP_KEY): pw,
+                vol.Required(CONF_APP_SECRET): pw,
+            }),
+            errors=errors,
         )
 
     async def async_step_add_stock_code(self, user_input=None):

@@ -102,13 +102,25 @@
         "data": {
           "friendly_name": "표시 이름 (한글 가능)"
         }
+      },
+      "change_key": {
+        "title": "API 키 변경",
+        "description": "한투에서 새로 발급한 App Key와 App Secret을 넣으세요. 맞는 키인지 KIS에 접속해 확인한 뒤 저장하고 통합을 다시 시작합니다. 종목·지수·MA·해외 목록은 그대로 유지됩니다. (이 창에서 아직 저장하지 않은 다른 변경은 반영되지 않으니 먼저 '저장'하세요)",
+        "data": {
+          "app_key": "App Key",
+          "app_secret": "App Secret"
+        }
       }
     },
     "error": {
       "already_exists": "이미 등록된 종목/지수입니다.",
       "invalid_periods": "기간을 콤마로 구분된 숫자로 입력해주세요 (예: 10,30,60,200).",
       "period_out_of_range": "각 기간은 2~480 사이 숫자여야 합니다.",
-      "invalid_code": "티커/코드를 확인해주세요 (영문·숫자가 하나 이상 있어야 합니다)."
+      "invalid_code": "티커/코드를 확인해주세요 (영문·숫자가 하나 이상 있어야 합니다).",
+      "invalid_auth": "App Key 또는 App Secret이 올바르지 않습니다(KIS 접속 확인 실패)."
+    },
+    "abort": {
+      "key_updated": "API 키를 바꿨습니다. 통합이 다시 시작되면 1~2분 안에 시세가 들어옵니다."
     }
   }
 }
